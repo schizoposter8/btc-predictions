@@ -7,30 +7,10 @@ import SubmitPanel from "./components/SubmitPanel";
 import Leaderboard from "./components/Leaderboard";
 import AdminPanel from "./components/AdminPanel";
 
-// Returns the last day of a given month (0-indexed) in 2026
-function getLastDayOfMonth(monthIndex) {
-  // monthIndex: 0=Jan, 1=Feb, ... 11=Dec
-  // new Date(year, month+1, 0) gives last day of that month
-  return new Date(2026, monthIndex + 1, 0).getDate();
-}
-
-// Fetch BTC closing price for a specific date from CoinGecko
-async function fetchHistoricalPrice(day, month, year) {
-  try {
-    const dd = String(day).padStart(2, "0");
-    const mm = String(month).padStart(2, "0");
-    const res = await fetch(
-      `https://api.coingecko.com/api/v3/coins/bitcoin/history?date=${dd}-${mm}-${year}&localization=false`
-    );
-    const data = await res.json();
-    if (data?.market_data?.current_price?.usd) {
-      return Math.round(data.market_data.current_price.usd);
-    }
-  } catch (e) {
-    // Silently fail
-  }
-  return null;
-}
+// Price freshness rules
+const PRICE_REFRESH_MS = 10 * 60 * 1000; // normal refresh
+const PRICE_RETRY_MS = 30 * 1000;        // retry after a failed fetch
+const PRICE_STALE_MS = 20 * 60 * 1000;   // older than this = stale
 
 export default function App() {
   const [predictions, setPredictions] = useState({});
@@ -39,6 +19,7 @@ export default function App() {
   const [finalPrice, setFinalPrice] = useState(null);
   const [adminPin, setAdminPin] = useState("beach bagel");
   const [storedMonthlyPrices, setStoredMonthlyPrices] = useState({});
+  const [apiMonthlyCloses, setApiMonthlyCloses] = useState({});
   const [currentPrice, setCurrentPrice] = useState(FALLBACK_PRICE);
   const [yearLow, setYearLow] = useState(YEAR_LOW);
   const [priceLoading, setPriceLoading] = useState(true);
@@ -57,8 +38,9 @@ export default function App() {
     // So index 3 = Mar (month 3 in calendar), stored key would be "2026-03"
     if (i >= 1 && i <= 12) {
       const key = `2026-${String(i).padStart(2, "0")}`;
-      if (storedMonthlyPrices[key]) {
-        return { ...m, price: storedMonthlyPrices[key] };
+      const fetched = storedMonthlyPrices[key] || apiMonthlyCloses[key];
+      if (fetched) {
+        return { ...m, price: fetched };
       }
     }
     return m;
@@ -78,95 +60,51 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Auto-fetch historical closing prices for completed months
+  // Persist monthly closes from /api/price to Firestore (only months not already stored)
   useEffect(() => {
     if (loading) return;
-
-    const now = new Date();
-    const currentYear = now.getFullYear();
-    const currentMonth = now.getMonth(); // 0-indexed: 0=Jan
-
-    // Only relevant for 2026 or later
-    if (currentYear < 2026) return;
-
-    // Determine which months are completed
-    // If it's 2026, months 0..currentMonth-1 are completed
-    // If it's 2027+, all 12 months are completed
-    const completedMonths = currentYear > 2026 ? 12 : currentMonth; // e.g. April (3) means Jan(0), Feb(1), Mar(2) done
-
-    const missing = [];
-    for (let m = 0; m < completedMonths; m++) {
-      const key = `2026-${String(m + 1).padStart(2, "0")}`; // "2026-01" for Jan
-      const monthlyIndex = m + 1; // MONTHLY_PRICES index: 1=Jan, 2=Feb, ...
-      // Skip if hardcoded or already stored
-      if (MONTHLY_PRICES[monthlyIndex]?.price !== null) continue;
-      if (storedMonthlyPrices[key]) continue;
-      missing.push({ key, monthIndex: m });
+    const missing = {};
+    for (const [key, price] of Object.entries(apiMonthlyCloses)) {
+      const monthlyIndex = Number(key.slice(5)); // "2026-03" -> 3
+      if (MONTHLY_PRICES[monthlyIndex]?.price !== null) continue; // hardcoded
+      if (storedMonthlyPrices[key]) continue;                     // already saved
+      missing[key] = price;
     }
+    if (Object.keys(missing).length === 0) return;
+    const merged = { ...storedMonthlyPrices, ...missing };
+    setStoredMonthlyPrices(merged);
+    updateState({ monthlyPrices: merged }).catch(() => {});
+  }, [loading, apiMonthlyCloses, storedMonthlyPrices]);
 
-    if (missing.length === 0) return;
-
-    // Fetch all missing prices
-    (async () => {
-      const updates = {};
-      for (const { key, monthIndex } of missing) {
-        const lastDay = getLastDayOfMonth(monthIndex);
-        const price = await fetchHistoricalPrice(lastDay, monthIndex + 1, 2026);
-        if (price) {
-          updates[key] = price;
-        }
-      }
-      if (Object.keys(updates).length > 0) {
-        const merged = { ...storedMonthlyPrices, ...updates };
-        setStoredMonthlyPrices(merged);
-        await updateState({ monthlyPrices: merged });
-      }
-    })();
-  }, [loading, storedMonthlyPrices]);
-
-  // Fetch live BTC price from CoinGecko (free, no API key needed)
+  // Fetch live BTC price, 2026 low and monthly closes from our cached serverless function
   const fetchPrice = useCallback(async () => {
     try {
-      const res = await fetch(
-        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd"
-      );
+      const res = await fetch("/api/price");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      if (data.bitcoin && data.bitcoin.usd) {
-        setCurrentPrice(Math.round(data.bitcoin.usd));
-        setLastUpdated(new Date());
-      }
-    } catch (e) {
-      // Keep using fallback or last known price
+      if (!data.price) throw new Error("No price in response");
+      setCurrentPrice(data.price);
+      setLastUpdated(new Date(data.fetchedAt || Date.now()));
+      if (data.yearLow > 0) setYearLow(data.yearLow);
+      if (data.monthlyCloses) setApiMonthlyCloses(data.monthlyCloses);
+      return true;
+    } catch {
+      return false; // keep last good price; UI marks it stale/unavailable
     } finally {
       setPriceLoading(false);
     }
-
-    // Fetch 2026 year-to-date low from CoinGecko
-    try {
-      const jan1 = new Date("2026-01-01T00:00:00Z").getTime();
-      const daysSinceJan1 = Math.ceil((Date.now() - jan1) / 86400000);
-      const lowRes = await fetch(
-        `https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency=usd&days=${daysSinceJan1}`
-      );
-      const lowData = await lowRes.json();
-      if (lowData?.prices?.length) {
-        // Filter to only 2026 data points and find the minimum
-        const prices2026 = lowData.prices.filter(p => p[0] >= jan1);
-        if (prices2026.length) {
-          const low = Math.round(Math.min(...prices2026.map(p => p[1])));
-          if (low > 0) setYearLow(low);
-        }
-      }
-    } catch (e) {
-      // Keep using fallback year low
-    }
   }, []);
 
-  // Fetch price on load and every 10 minutes
+  // Fetch on load, then every 10 min — or after 30 s if the last attempt failed
   useEffect(() => {
-    fetchPrice();
-    const interval = setInterval(fetchPrice, 600000);
-    return () => clearInterval(interval);
+    let timer;
+    let cancelled = false;
+    const run = async () => {
+      const ok = await fetchPrice();
+      if (!cancelled) timer = setTimeout(run, ok ? PRICE_REFRESH_MS : PRICE_RETRY_MS);
+    };
+    run();
+    return () => { cancelled = true; clearTimeout(timer); };
   }, [fetchPrice]);
 
   // Countdown timer to contest end
@@ -194,11 +132,13 @@ export default function App() {
     if (loading || finalPrice !== null || priceLoading) return;
     const now = new Date();
     if (now < DEADLINE) return;
+    // Only a real, fresh fetch counts — never the fallback or a stale value
+    if (!lastUpdated || now - lastUpdated > PRICE_STALE_MS) return;
     if (currentPrice && currentPrice !== FALLBACK_PRICE) {
       setFinalPrice(currentPrice);
       updateState({ finalPrice: currentPrice });
     }
-  }, [loading, finalPrice, priceLoading, currentPrice]);
+  }, [loading, finalPrice, priceLoading, currentPrice, lastUpdated]);
 
   const handleSubmit = useCallback(async (name, price) => {
     const updated = {
@@ -223,6 +163,13 @@ export default function App() {
       </div>
     );
   }
+
+  const hasLivePrice = lastUpdated !== null;
+  const priceIsStale = hasLivePrice && Date.now() - lastUpdated.getTime() > PRICE_STALE_MS;
+  const priceIsFresh = hasLivePrice && !priceIsStale;
+  const currentPriceText = priceLoading
+    ? "Loading..."
+    : hasLivePrice ? formatPrice(currentPrice) : "Price unavailable";
 
   return (
     <div style={{
@@ -278,7 +225,7 @@ export default function App() {
             flexWrap: "wrap"
           }}>
             {[
-              { label: "Current Price", value: priceLoading ? "Loading..." : formatPrice(currentPrice), color: "#f7931a" },
+              { label: "Current Price", value: currentPriceText, color: hasLivePrice ? "#f7931a" : "#999" },
               { label: "All-Time High", value: formatPrice(ATH), color: "#1a1a2a" },
               { label: "2026 Low", value: formatPrice(yearLow), color: "#ff4757" },
             ].map((item, i) => (
@@ -288,7 +235,7 @@ export default function App() {
                   letterSpacing: 1.5, fontFamily: "'JetBrains Mono', monospace", marginBottom: 3,
                   display: "flex", alignItems: "center", justifyContent: "center", gap: 6
                 }}>
-                  {i === 0 && !priceLoading && (
+                  {i === 0 && priceIsFresh && (
                     <span style={{
                       width: 6, height: 6, borderRadius: "50%", background: "#00d68f",
                       display: "inline-block", animation: "pulse 2s infinite"
@@ -305,12 +252,15 @@ export default function App() {
               </div>
             ))}
           </div>
-          {lastUpdated && (
+          {!priceLoading && (
             <div style={{
-              textAlign: "center", marginTop: 8, fontSize: 10, color: "#aaa",
+              textAlign: "center", marginTop: 8, fontSize: 10,
+              color: priceIsFresh ? "#aaa" : "#ff4757",
               fontFamily: "'JetBrains Mono', monospace"
             }}>
-              Live · updates every 10 min · last updated {lastUpdated.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "America/New_York" })} EST
+              {!hasLivePrice
+                ? "Couldn't load live price · retrying every 30 sec"
+                : `${priceIsStale ? "⚠ Stale price — retrying" : "Live · updates every 10 min"} · last updated ${lastUpdated.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "America/New_York" })} EST`}
             </div>
           )}
         </div>
