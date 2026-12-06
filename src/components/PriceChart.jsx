@@ -225,7 +225,7 @@ export default function PriceChart({ predictions, members, currentPrice, monthly
               </g>
 
               {/* Name label on right side */}
-              <g transform={`translate(${PAD.left + chartW + 12}, ${pred.labelY})`}>
+              <g transform={`translate(${PAD.left + chartW + 32}, ${pred.labelY})`}>
                 <rect x="0" y="-11" width="130" height="22" rx="6"
                   fill={isHovered ? color + "33" : "#ffffff"}
                   stroke={color} strokeWidth={isHovered ? 1.5 : 0.5} />
