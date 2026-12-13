@@ -11,6 +11,8 @@ import AdminPanel from "./components/AdminPanel";
 const PRICE_REFRESH_MS = 10 * 60 * 1000; // normal refresh
 const PRICE_RETRY_MS = 30 * 1000;        // retry after a failed fetch
 const PRICE_STALE_MS = 20 * 60 * 1000;   // older than this = stale
+const NOON_CHECK_MS = 60 * 1000;         // after the deadline, check for the noon price every minute
+const AFTER_DEADLINE_MS = 3 * 60 * 1000; // first check ~3 min after noon (CoinGecko needs a moment)
 
 export default function App() {
   const [predictions, setPredictions] = useState({});
@@ -21,6 +23,7 @@ export default function App() {
   const [storedMonthlyPrices, setStoredMonthlyPrices] = useState({});
   const [apiMonthlyCloses, setApiMonthlyCloses] = useState({});
   const [currentPrice, setCurrentPrice] = useState(FALLBACK_PRICE);
+  const [noonPrice, setNoonPrice] = useState(null); // recorded BTC price at the deadline
   const [yearLow, setYearLow] = useState(YEAR_LOW);
   const [priceLoading, setPriceLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
@@ -87,21 +90,30 @@ export default function App() {
       setLastUpdated(new Date(data.fetchedAt || Date.now()));
       if (data.yearLow > 0) setYearLow(data.yearLow);
       if (data.monthlyCloses) setApiMonthlyCloses(data.monthlyCloses);
-      return true;
+      if (data.noonPrice > 0) setNoonPrice(data.noonPrice);
+      return { ok: true, hasNoon: data.noonPrice > 0 };
     } catch {
-      return false; // keep last good price; UI marks it stale/unavailable
+      return { ok: false, hasNoon: false }; // keep last good price; UI marks it stale/unavailable
     } finally {
       setPriceLoading(false);
     }
   }, []);
 
-  // Fetch on load, then every 10 min — or after 30 s if the last attempt failed
+  // Fetch on load, then every 10 min — or after 30 s if the last attempt failed.
+  // Around the deadline: check again ~3 min after noon, then every minute until
+  // the noon price is available.
   useEffect(() => {
     let timer;
     let cancelled = false;
     const run = async () => {
-      const ok = await fetchPrice();
-      if (!cancelled) timer = setTimeout(run, ok ? PRICE_REFRESH_MS : PRICE_RETRY_MS);
+      const { ok, hasNoon } = await fetchPrice();
+      if (cancelled) return;
+      const now = Date.now();
+      const deadline = DEADLINE.getTime();
+      let delay = ok ? PRICE_REFRESH_MS : PRICE_RETRY_MS;
+      if (now < deadline && now + delay > deadline) delay = deadline - now + AFTER_DEADLINE_MS;
+      if (now >= deadline && !hasNoon) delay = Math.min(delay, NOON_CHECK_MS);
+      timer = setTimeout(run, delay);
     };
     run();
     return () => { cancelled = true; clearTimeout(timer); };
@@ -127,18 +139,18 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
-  // Auto-finalize: when past deadline and no final price set, lock in the current BTC price
+  // Auto-finalize: after the deadline, lock in the recorded BTC price AT the
+  // deadline (not the price whenever someone happens to visit). The database
+  // only accepts the first final price, so every visitor ends up with the same one.
   useEffect(() => {
-    if (loading || finalPrice !== null || priceLoading) return;
-    const now = new Date();
-    if (now < DEADLINE) return;
-    // Only a real, fresh fetch counts — never the fallback or a stale value
-    if (!lastUpdated || now - lastUpdated > PRICE_STALE_MS) return;
-    if (currentPrice && currentPrice !== FALLBACK_PRICE) {
-      setFinalPrice(currentPrice);
-      updateState({ finalPrice: currentPrice });
-    }
-  }, [loading, finalPrice, priceLoading, currentPrice, lastUpdated]);
+    if (loading || finalPrice !== null) return;
+    if (new Date() < DEADLINE) return;
+    if (!noonPrice || noonPrice === FALLBACK_PRICE) return;
+    setFinalPrice(noonPrice);
+    updateState({ finalPrice: noonPrice }).catch(() => {
+      // Someone else's visitor saved it first; the live database listener shows theirs.
+    });
+  }, [loading, finalPrice, noonPrice]);
 
   const handleSubmit = useCallback(async (name, price) => {
     const updated = {
